@@ -30,12 +30,37 @@ const PUSH_EVERY_MS = 2500; // fréquence max des mises à jour du statut
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (k) => Math.floor(Math.random() * k);
 const stripHtml = (s) => String(s || "").replace(/<[^>]*>/g, "").trim();
+// Texte normalisé pour comparer (minuscules, sans accents ni ponctuation).
+const norm = (s) =>
+  stripHtml(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+// Copie « propre » d'un événement (sans fonctions ni getters).
+const plain = (o) => { try { return JSON.parse(JSON.stringify(o || {})); } catch (e) { return {}; } };
+
+// Toutes les chaînes d'un objet (profondeur limitée).
+function strings(o, out, depth) {
+  out = out || [];
+  if (depth > 5 || o == null) return out;
+  if (typeof o === "string") out.push(o);
+  else if (typeof o === "object") for (const k of Object.keys(o)) strings(o[k], out, (depth || 0) + 1);
+  return out;
+}
+// Premier entier trouvé sous l'une des clés données (profondeur limitée).
+function findInt(o, keys, depth) {
+  if (!o || typeof o !== "object" || depth > 4) return undefined;
+  for (const k of keys) if (Number.isInteger(o[k])) return o[k];
+  for (const k of Object.keys(o)) {
+    const v = findInt(o[k], keys, (depth || 0) + 1);
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Statut partagé (lu par la page)
 // ---------------------------------------------------------------------------
 const status = {
-  v: 2,
+  v: 3,
+  debug: {},
   session: SESSION,
   runId: process.env.GITHUB_RUN_ID || null,
   phase: "chargement", // chargement | en_jeu | termine | erreur
@@ -158,6 +183,8 @@ async function loadQuiz(id) {
       type: q.type,
       n: choices.length,
       correct,
+      title: norm(q.question),
+      answers: choices.map((c) => norm(c.answer)),
       text: stripHtml((choices.find((c) => c.correct) || {}).answer),
       range: range ? { start: range.start, end: range.end, correct: range.correct } : null,
     };
@@ -165,11 +192,41 @@ async function loadQuiz(id) {
   return { title: data.title || "", questions };
 }
 
-// Choisit la réponse à envoyer. Renvoie { value, scored, wrong } ou null si on ne sait pas répondre.
-function pickAnswer(info, q, cfg) {
-  const type = q.gameBlockType || (info && info.type) || "quiz";
-  const counts = Array.isArray(q.quizQuestionAnswers) ? q.quizQuestionAnswers : [];
-  const n = counts[q.questionIndex] || (info && info.n) || 4;
+// Retrouve la question en cours dans le quiz, quel que soit le format envoyé par Kahoot :
+// 1) un numéro de question explicite, 2) le texte de la question, 3) un compteur qui saute les diapos d'info.
+const INDEX_KEYS = ["questionIndex", "gameBlockIndex", "blockIndex", "currentQuestionIndex"];
+function resolveQuestion(raw, quiz, tracker) {
+  const explicit = findInt(raw, INDEX_KEYS, 0);
+  if (explicit !== undefined && explicit >= 0 && explicit < quiz.questions.length) return { idx: explicit, how: "numéro" };
+
+  const texts = new Set(strings(raw).map(norm).filter((s) => s.length > 3));
+  const hits = quiz.questions.map((q, i) => (q.title && texts.has(q.title) ? i : -1)).filter((i) => i >= 0);
+  if (hits.length) return { idx: hits.find((i) => i >= tracker.next) ?? hits[0], how: "texte" };
+
+  let i = tracker.next;
+  while (i < quiz.questions.length - 1 && quiz.questions[i].type === "content") i++;
+  return { idx: Math.min(i, quiz.questions.length - 1), how: "compteur" };
+}
+
+// Si Kahoot envoie les réponses dans l'ordre affiché (réponses mélangées), renvoie
+// order[position affichée] = index d'origine. Sinon null.
+function displayOrder(raw, info) {
+  if (!info || info.answers.length < 2 || info.answers.some((a) => !a)) return null;
+  let found = null;
+  (function walk(o, depth) {
+    if (found || !o || typeof o !== "object" || depth > 5) return;
+    if (Array.isArray(o) && o.length === info.answers.length) {
+      const labels = o.map((x) => norm(typeof x === "string" ? x : x && (x.answer || x.text || x.title || x.label)));
+      const order = labels.map((l) => info.answers.indexOf(l));
+      if (order.every((v) => v >= 0) && new Set(order).size === order.length) { found = order; return; }
+    }
+    for (const k of Object.keys(o)) walk(o[k], depth + 1);
+  })(raw, 0);
+  return found;
+}
+
+// Choisit la réponse à envoyer (indices d'origine). Renvoie { value, scored, wrong } ou null.
+function pickAnswer(info, type, n, cfg) {
   const makeError = Math.random() < cfg.err;
   const others = (correct) => [...Array(n).keys()].filter((i) => !correct.includes(i));
 
@@ -224,7 +281,9 @@ function startBot(cfg, quiz) {
   const client = new Kahoot();
   let reconnecting = false;
   let stopped = false;
-  let current = null; // { idx, choice }
+  let current = null; // { seq, choice, sent }
+  let questionSeq = 0;
+  const tracker = { next: 0 }; // prochaine question attendue (pour le compteur de secours)
   let misses = 0; // réponses « sûres » comptées fausses
 
   const set = (state, detail) => {
@@ -256,44 +315,72 @@ function startBot(cfg, quiz) {
   });
 
   client.on("QuestionStart", (q) => {
+    const raw = plain(q);
     if (!rawLogged) {
       rawLogged = true;
-      console.log("QuestionStart (brut) :", JSON.stringify(q));
+      console.log("QuestionStart (brut) :", JSON.stringify(raw));
+      status.debug.questionStart = JSON.stringify(raw).slice(0, 1500);
     }
-    const idx = Number.isInteger(q.questionIndex) ? q.questionIndex : 0;
+    const { idx, how } = resolveQuestion(raw, quiz, tracker);
+    tracker.next = idx + 1;
+    const seq = ++questionSeq;
     const label = "Q" + (idx + 1);
     st.q = idx + 1;
+    status.debug.index = how;
     const info = quiz.questions[idx];
-    const choice = pickAnswer(info, q, cfg);
-    current = { idx, choice };
-    if (!choice) return set("connecte", label + " : type non géré (" + (q.gameBlockType || "?") + ")");
+    const type = raw.gameBlockType || raw.questionType || (info && info.type) || raw.type || "quiz";
+    const counts = Array.isArray(raw.quizQuestionAnswers) ? raw.quizQuestionAnswers : [];
+    const n = (info && info.n) || counts[idx] || 4;
+    const choice = pickAnswer(info, type, n, cfg);
+    current = { seq, choice, sent: false };
+    if (!choice) return set("connecte", label + " : type non géré (" + type + ")");
+
+    // Réponses mélangées : on convertit les indices d'origine en positions affichées.
+    const order = displayOrder(raw, info);
+    const toShown = (i) => (order ? order.indexOf(i) : i);
+    let value = choice.value;
+    if (["quiz", "survey"].includes(type) && typeof value === "number") value = toShown(value);
+    if (Array.isArray(value) && type !== "jumble") value = value.map(toShown);
 
     const [min, max] = cfg.delay;
-    const available = Number(q.timeAvailable) > 0 ? Number(q.timeAvailable) : 20000;
+    const available = Number(raw.timeAvailable) > 0 ? Number(raw.timeAvailable) : 20000;
     const wait = Math.max(0, Math.min(min + Math.random() * (max - min), available - 1500));
     set("connecte", label + (wait ? " : réponse dans " + (wait / 1000).toFixed(1) + " s" : " : réponse immédiate"));
 
     setTimeout(() => {
-      if (stopped || !current || current.idx !== idx) return;
+      if (stopped || !current || current.seq !== seq) return;
+      // La librairie lit le numéro et le type de question ici pour construire la réponse.
+      client.quiz = client.quiz || {};
+      client.quiz.currentQuestion = Object.assign(client.quiz.currentQuestion || {}, { questionIndex: idx, gameBlockType: type });
       client
-        .answer(choice.value)
-        .then(() => set(null, label + " : répondu" + (choice.wrong ? " (erreur volontaire)" : "")))
+        .answer(value)
+        .then(() => {
+          current.sent = true;
+          set(null, label + " : répondu" + (choice.wrong ? " (erreur volontaire)" : ""));
+        })
         .catch(() => set(null, label + " : échec de l'envoi"));
     }, wait);
   });
 
   client.on("QuestionEnd", (e) => {
     if (!e) return;
+    const raw = plain(e);
+    if (!status.debug.questionEnd) status.debug.questionEnd = JSON.stringify(raw).slice(0, 1500);
+    const last = findInt(raw, ["lastGameBlockIndex"], 0);
+    if (Number.isInteger(last) && last >= 0) tracker.next = last + 1;
     const label = "Q" + (st.q || "?");
-    if (typeof e.totalScore === "number") st.score = e.totalScore;
-    if (typeof e.rank === "number") st.rank = e.rank;
+    if (typeof raw.totalScore === "number") st.score = raw.totalScore;
+    if (typeof raw.rank === "number") st.rank = raw.rank;
     const choice = current && current.choice;
-    if (e.hasAnswer === false || !choice) return set(null, label + " : pas de réponse");
+    if (!choice) return set(null, label + " : pas de réponse (question non gérée)");
+    if (raw.hasAnswer === false) {
+      return set(null, label + (current.sent ? " : réponse envoyée mais refusée par Kahoot" : " : pas de réponse"));
+    }
     if (!choice.scored) return set(null, label + " : sondage");
-    if (e.isCorrect) st.ok++;
+    if (raw.isCorrect) st.ok++;
     else st.ko++;
-    set(null, label + " : " + (e.isCorrect ? "bonne réponse" : "mauvaise réponse"));
-    if (!e.isCorrect && !choice.wrong && !choice.guess && ++misses >= 2) {
+    set(null, label + " : " + (raw.isCorrect ? "bonne réponse" : "mauvaise réponse"));
+    if (!raw.isCorrect && !choice.wrong && !choice.guess && ++misses >= 2) {
       warn("Des réponses sûres sont comptées fausses : désactive « mélanger les questions » et « mélanger les réponses » dans les options de la partie, et vérifie l'ID du quiz.");
     }
   });
