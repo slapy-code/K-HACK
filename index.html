@@ -69,18 +69,23 @@
     <label for="pin">PIN de la partie</label>
     <input id="pin" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="1234567">
 
+    <label for="quiz">Quiz : lien de ta page d’hôte (ou ID)</label>
+    <input id="quiz" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="https://play.kahoot.it/v2/lobby?quizId=...">
+    <div class="hint">Copie l’adresse de l’onglet où tu animes la partie : elle contient l’ID du quiz. Le quiz doit être public.</div>
+
     <div class="head"><span class="label">Bots</span><span class="chip" id="count"></span></div>
     <div id="bots"></div>
     <button id="add" class="ghost" type="button">+ Ajouter un bot</button>
 
     <button id="go" class="primary" type="button">Envoyer les bots</button>
+    <button id="stopAll" class="ghost" type="button">Arrêter tous les bots en cours</button>
     <div id="msg"></div>
   </div>
 
   <section id="live" class="card" hidden>
     <div class="live-head">
       <div><strong>En direct</strong><div id="runState" class="hint"></div></div>
-      <button id="stop" class="danger" type="button">Arrêter</button>
+      <button id="stop" class="danger" type="button">Tout arrêter</button>
     </div>
     <ul id="warnings"></ul>
     <div id="liveBots"></div>
@@ -96,9 +101,6 @@
     <input id="token" type="password" autocomplete="off" placeholder="github_pat_...">
     <div class="hint">Enregistré uniquement dans ce navigateur. Droit nécessaire : « Actions : Read and write » sur ce dépôt.</div>
 
-    <label for="quiz">Quiz (lien ou ID)</label>
-    <input id="quiz" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="https://create.kahoot.it/details/...">
-    <div class="hint">Le quiz doit être public. Avant de lancer la partie, désactive « mélanger les questions / réponses ».</div>
   </details>
 </main>
 
@@ -125,7 +127,7 @@
     var guess = location.hostname.split(".")[0] + "/" + (location.pathname.split("/")[1] || "");
     if (guess.slice(-1) !== "/") { $("repo").value = guess; save("repo", guess); }
   }
-  if (!$("repo").value || !$("token").value || !$("quiz").value) $("settings").open = true;
+  if (!$("repo").value || !$("token").value) $("settings").open = true;
 
   function show(text, cls, html) {
     var m = $("msg");
@@ -226,7 +228,8 @@
     if (names.some(function (n) { return !n; })) return show("Chaque bot doit avoir un nom.", "err");
     var lower = names.map(function (n) { return n.toLowerCase(); });
     if (lower.some(function (n, i) { return lower.indexOf(n) !== i; })) return show("Deux bots ont le même nom.", "err");
-    if (!repo || !token || !quiz) { $("settings").open = true; return show("Complète les réglages ci-dessous (dépôt, token, quiz).", "err"); }
+    if (!quiz) return show("Colle le lien de ta page d’hôte ou l’ID du quiz.", "err");
+    if (!repo || !token) { $("settings").open = true; return show("Complète le quiz et les réglages (dépôt, token).", "err"); }
 
     var session = Math.random().toString(36).slice(2, 10);
     var payload = bots.map(function (b) { return { name: b.name.trim(), delay: b.delay, err: Number(b.err) || 0 }; });
@@ -357,16 +360,35 @@
     });
   }
 
-  $("stop").onclick = function () {
-    if (!active) return;
-    if (!active.runId) { $("runState").textContent = "Le run n’a pas encore démarré, réessaie dans quelques secondes."; return; }
-    $("stop").disabled = true;
-    api("POST", "/actions/runs/" + active.runId + "/cancel").then(function (r) {
-      $("runState").textContent = r.status === 202 ? "Arrêt demandé…" : "Arrêt refusé par GitHub (HTTP " + r.status + ").";
-      if (r.status !== 202) $("stop").disabled = false;
-      clearTimeout(timer);
-      timer = setTimeout(poll, 2000);
-    }).catch(function () { $("stop").disabled = false; });
+  // Arrête TOUTES les exécutions de bots en cours ou en attente (y compris celles lancées avant).
+  function stopAll() {
+    var lists = ["in_progress", "queued"].map(function (s) {
+      return api("GET", "/actions/workflows/bot.yml/runs?status=" + s + "&per_page=50")
+        .then(function (r) { return r.ok ? r.json() : { workflow_runs: [] }; })
+        .then(function (j) { return j.workflow_runs || []; });
+    });
+    return Promise.all(lists).then(function (res) {
+      var seen = {};
+      var runs = res[0].concat(res[1]).filter(function (w) { return seen[w.id] ? false : (seen[w.id] = true); });
+      return Promise.all(runs.map(function (w) { return api("POST", "/actions/runs/" + w.id + "/cancel"); }))
+        .then(function () { return runs.length; });
+    });
+  }
+
+  function stopClicked(btn, out) {
+    btn.disabled = true;
+    out("Arrêt en cours…");
+    stopAll().then(function (n) {
+      out(n ? n + " exécution(s) arrêtée(s)." : "Aucun bot en cours.");
+      if (active && !active.done) { clearTimeout(timer); timer = setTimeout(poll, 2000); }
+    }).catch(function () { out("Impossible de joindre GitHub."); })
+      .then(function () { btn.disabled = false; });
+  }
+
+  $("stop").onclick = function () { stopClicked($("stop"), function (t) { $("runState").textContent = t; }); };
+  $("stopAll").onclick = function () {
+    if (!$("repo").value.trim() || !$("token").value.trim()) { $("settings").open = true; return show("Complète les réglages (dépôt, token).", "err"); }
+    stopClicked($("stopAll"), function (t) { show(t); });
   };
 
   document.addEventListener("visibilitychange", function () {
