@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bot Kahoot</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f4ff; --card:#fff; --text:#1d1b2e; --muted:#6b6880; --line:#e3e0f0; --accent:#6b3fd4; --ok:#1f9d55; --err:#d23a4a; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14121f; --card:#1e1b2e; --text:#f1eff9; --muted:#a19dbb; --line:#322e48; --accent:#8c6bf0; --ok:#4cc27f; --err:#ff6b7a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, "Segoe UI", sans-serif; padding: max(20px, env(safe-area-inset-top)) 16px 40px; }
+  main { max-width: 440px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 4px 0 16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; }
+  label { display:block; font-size:13px; color:var(--muted); margin: 14px 0 6px; }
+  .card > label:first-child { margin-top: 0; }
+  input { width:100%; font-size:17px; padding:12px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+  input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  #go { width:100%; margin-top:18px; font-size:18px; font-weight:600; padding:14px; border-radius:12px; border:0; background:var(--accent); color:#fff; cursor:pointer; }
+  #go:disabled { opacity:.5; }
+  #msg { margin-top:14px; font-size:15px; min-height:22px; }
+  #msg.ok { color:var(--ok); } #msg.err { color:var(--err); }
+  #msg a { color:inherit; }
+  details { margin-top:18px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 18px; }
+  summary { cursor:pointer; font-weight:600; }
+  .hint { font-size:12px; color:var(--muted); margin-top:6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bot Kahoot</h1>
+
+  <div class="card">
+    <label for="name">Nom du bot</label>
+    <input id="name" maxlength="15" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="MonBot">
+
+    <label for="pin">PIN de la partie</label>
+    <input id="pin" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="1234567">
+
+    <button id="go">Envoyer le bot</button>
+    <div id="msg"></div>
+  </div>
+
+  <details id="settings">
+    <summary>Réglages (à faire une seule fois)</summary>
+    <label for="repo">Dépôt GitHub (compte/nom)</label>
+    <input id="repo" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="slapy-code/kahoot-bot">
+
+    <label for="token">Token GitHub</label>
+    <input id="token" type="password" autocomplete="off" placeholder="github_pat_...">
+    <div class="hint">Enregistré uniquement dans ce navigateur.</div>
+
+    <label for="quiz">Quiz (lien ou ID)</label>
+    <input id="quiz" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="https://create.kahoot.it/details/...">
+  </details>
+</main>
+
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+  var UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  var KEYS = ["name", "repo", "token", "quiz"];
+
+  function load(k) { try { return localStorage.getItem("kb_" + k) || ""; } catch (e) { return ""; } }
+  function save(k, v) { try { localStorage.setItem("kb_" + k, v); } catch (e) {} }
+
+  KEYS.forEach(function (k) {
+    $(k).value = load(k);
+    $(k).addEventListener("input", function () { save(k, $(k).value.trim()); });
+  });
+
+  // Si la page est sur compte.github.io/depot, on pré-remplit le dépôt.
+  if (!$("repo").value && /\.github\.io$/.test(location.hostname)) {
+    var guess = location.hostname.split(".")[0] + "/" + (location.pathname.split("/")[1] || "");
+    if (guess.slice(-1) !== "/") { $("repo").value = guess; save("repo", guess); }
+  }
+  if (!$("repo").value || !$("token").value || !$("quiz").value) $("settings").open = true;
+
+  function show(text, cls, html) {
+    var m = $("msg");
+    m.className = cls || "";
+    if (html) m.innerHTML = html; else m.textContent = text;
+  }
+
+  $("go").onclick = function () {
+    var name = $("name").value.trim();
+    var pin = $("pin").value.replace(/\D/g, "");
+    var repo = $("repo").value.trim();
+    var token = $("token").value.trim();
+    var quiz = ($("quiz").value.match(UUID) || [""])[0].toLowerCase();
+
+    if (!name || !pin) return show("Entre le nom du bot et le PIN.", "err");
+    if (!repo || !token || !quiz) { $("settings").open = true; return show("Complète les réglages ci-dessous (dépôt, token, quiz).", "err"); }
+
+    $("go").disabled = true;
+    show("Envoi en cours…");
+
+    fetch("https://api.github.com/repos/" + repo + "/actions/workflows/bot.yml/dispatches", {
+      method: "POST",
+      headers: {
+        "Accept": "application/vnd.github+json",
+        "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ ref: "main", inputs: { pin: pin, name: name, quiz: quiz } })
+    }).then(function (r) {
+      if (r.status === 204) {
+        show("", "ok", "✅ Bot envoyé. Il rejoint la partie dans 20 à 40 secondes. " +
+          "<a href=\"https://github.com/" + repo + "/actions\" target=\"_blank\" rel=\"noopener\">Voir l’exécution</a>");
+        return;
+      }
+      if (r.status === 401 || r.status === 403) return show("Token refusé : vérifie qu’il a le droit « Actions : lecture et écriture » sur ce dépôt.", "err");
+      if (r.status === 404) return show("Dépôt ou workflow introuvable : vérifie le nom du dépôt et le fichier .github/workflows/bot.yml.", "err");
+      return r.json().then(function (j) { show("Erreur GitHub : " + (j.message || r.status), "err"); });
+    }).catch(function () {
+      show("Impossible de joindre GitHub. Vérifie ta connexion.", "err");
+    }).then(function () { $("go").disabled = false; });
+  };
+</script>
+</body>
+</html>
