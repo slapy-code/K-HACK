@@ -59,6 +59,19 @@
   .foot { margin-top:12px; font-size:13px; }
   details { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:14px 18px; }
   summary { cursor:pointer; font-weight:600; }
+  .seg { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; border-radius:12px; background:var(--bg); border:1px solid var(--line); margin-top:16px; }
+  .seg button { border:0; border-radius:9px; padding:9px 6px; font-size:14px; background:transparent; color:var(--muted); }
+  .seg button[aria-selected="true"] { background:var(--card); color:var(--text); font-weight:600; box-shadow:0 1px 3px rgba(0,0,0,.12); }
+  #quizBox { margin-top:12px; padding:12px; border-radius:12px; background:var(--bg); font-size:14px; }
+  #quizBox:empty { display:none; }
+  #quizBox .qt { font-weight:600; }
+  #quizBox .ql { display:flex; gap:8px; align-items:center; margin-top:6px; }
+  #quizBox .ql a { color:var(--accent); font-size:13px; word-break:break-all; flex:1; }
+  #quizBox .copy { border:1px solid var(--line); background:transparent; color:var(--text); border-radius:8px; padding:4px 10px; font-size:12px; }
+  #quizBox .cands { margin:10px 0 0; padding:0; list-style:none; font-size:13px; }
+  #quizBox .cands li { padding:4px 0; border-top:1px solid var(--line); display:flex; gap:8px; }
+  #quizBox .cands li.out { opacity:.45; text-decoration:line-through; }
+  #quizBox .cands a { color:inherit; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 </style>
 </head>
 <body>
@@ -69,15 +82,29 @@
     <label for="pin">PIN de la partie</label>
     <input id="pin" inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="1234567">
 
-    <label for="quiz">Quiz : lien de ta page d’hôte (ou ID)</label>
-    <input id="quiz" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="https://play.kahoot.it/v2/lobby?quizId=...">
-    <div class="hint">Copie l’adresse de l’onglet où tu animes la partie : elle contient l’ID du quiz. Le quiz doit être public.</div>
+    <div class="seg" role="tablist" aria-label="Comment trouver le quiz">
+      <button type="button" role="tab" data-src="host">J’anime la partie</button>
+      <button type="button" role="tab" data-src="auto">Un autre anime</button>
+    </div>
+
+    <div id="srcHost">
+      <label for="quiz">Quiz : lien de ta page d’hôte (ou ID)</label>
+      <input id="quiz" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="https://play.kahoot.it/v2/lobby?quizId=...">
+      <div class="hint">Copie l’adresse de l’onglet où tu animes la partie : elle contient l’ID du quiz. Le quiz doit être public.</div>
+    </div>
+
+    <div id="srcAuto" hidden>
+      <label for="keywords">Titre du quiz (tel qu’affiché sur l’écran de l’hôte)</label>
+      <input id="keywords" autocomplete="off" placeholder="ex. Les capitales d’Europe">
+      <div class="hint">Les bots retrouvent le quiz tout seuls au lancement de la partie et publient son lien <code>create.kahoot.it/details/…</code>. Envoie-les <b>avant</b> que l’hôte lance la partie. Seuls les quiz publics sont trouvables.</div>
+    </div>
 
     <div class="head"><span class="label">Bots</span><span class="chip" id="count"></span></div>
     <div id="bots"></div>
     <button id="add" class="ghost" type="button">+ Ajouter un bot</button>
 
     <button id="go" class="primary" type="button">Envoyer les bots</button>
+    <button id="find" class="ghost" type="button" hidden>🔎 Trouver seulement le lien du quiz</button>
     <button id="stopAll" class="ghost" type="button">Arrêter tous les bots en cours</button>
     <div id="msg"></div>
   </div>
@@ -88,6 +115,7 @@
       <button id="stop" class="danger" type="button">Tout arrêter</button>
     </div>
     <ul id="warnings"></ul>
+    <div id="quizBox"></div>
     <div id="liveBots"></div>
     <div class="foot"><a id="runLink" target="_blank" rel="noopener">Voir l’exécution sur GitHub</a></div>
   </section>
@@ -117,7 +145,7 @@
   function save(k, v) { try { localStorage.setItem("kb_" + k, v); } catch (e) {} }
   function loadJSON(k, d) { try { return JSON.parse(load(k)) || d; } catch (e) { return d; } }
 
-  ["repo", "token", "quiz"].forEach(function (k) {
+  ["repo", "token", "quiz", "keywords"].forEach(function (k) {
     $(k).value = load(k);
     $(k).addEventListener("input", function () { save(k, $(k).value.trim()); });
   });
@@ -141,6 +169,19 @@
     if (text != null) e.textContent = text;
     return e;
   }
+
+  // ---------- source du quiz : lien d’hôte ou recherche automatique ----------
+  var src = load("src") === "auto" ? "auto" : "host";
+  function setSrc(v) {
+    src = v;
+    save("src", v);
+    Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) { b.setAttribute("aria-selected", String(b.dataset.src === v)); });
+    $("srcHost").hidden = v !== "host";
+    $("srcAuto").hidden = v !== "auto";
+    $("find").hidden = v !== "auto";
+  }
+  Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) { b.onclick = function () { setSrc(b.dataset.src); }; });
+  setSrc(src);
 
   // ---------- liste des bots ----------
   var bots = loadJSON("bots", null);
@@ -217,32 +258,38 @@
   }
 
   // ---------- envoi ----------
-  $("go").onclick = function () {
+  function send(mode) {
+    var btn = mode === "find" ? $("find") : $("go");
     var pin = $("pin").value.replace(/\D/g, "");
     var repo = $("repo").value.trim();
     var token = $("token").value.trim();
-    var quiz = ($("quiz").value.match(UUID) || [""])[0].toLowerCase();
+    var quiz = src === "host" ? ($("quiz").value.match(UUID) || [""])[0].toLowerCase() : "";
+    var keywords = src === "auto" ? $("keywords").value.trim() : "";
 
     if (!pin) return show("Entre le PIN de la partie.", "err");
     var names = bots.map(function (b) { return (b.name || "").trim(); });
     if (names.some(function (n) { return !n; })) return show("Chaque bot doit avoir un nom.", "err");
     var lower = names.map(function (n) { return n.toLowerCase(); });
     if (lower.some(function (n, i) { return lower.indexOf(n) !== i; })) return show("Deux bots ont le même nom.", "err");
-    if (!quiz) return show("Colle le lien de ta page d’hôte ou l’ID du quiz.", "err");
-    if (!repo || !token) { $("settings").open = true; return show("Complète le quiz et les réglages (dépôt, token).", "err"); }
+    if (src === "host" && !quiz) return show("Colle le lien de ta page d’hôte ou l’ID du quiz.", "err");
+    if (src === "auto" && keywords.length < 3) return show("Tape le titre du quiz affiché sur l’écran de l’hôte.", "err");
+    if (!repo || !token) { $("settings").open = true; return show("Complète les réglages (dépôt, token).", "err"); }
 
     var session = Math.random().toString(36).slice(2, 10);
     var payload = bots.map(function (b) { return { name: b.name.trim(), delay: b.delay, err: Number(b.err) || 0 }; });
+    if (mode === "find") payload = payload.slice(0, 1); // un seul observateur
 
-    $("go").disabled = true;
+    btn.disabled = true;
     show("Envoi en cours…");
 
     api("POST", "/actions/workflows/bot.yml/dispatches", {
       ref: "main",
-      inputs: { pin: pin, quiz: quiz, bots: JSON.stringify(payload), session: session }
+      inputs: { pin: pin, quiz: quiz, keywords: keywords, mode: mode, bots: JSON.stringify(payload), session: session }
     }).then(function (r) {
       if (r.status === 204) {
-        show("", "ok", "✅ " + payload.length + " bot(s) envoyé(s). Ils rejoignent la partie dans 20 à 40 secondes.");
+        show("", "ok", mode === "find"
+          ? "🔎 Observateur « " + payload[0].name + " » envoyé (20 à 40 s). Le lien s’affichera quand l’hôte lancera la partie."
+          : "✅ " + payload.length + " bot(s) envoyé(s). Ils rejoignent la partie dans 20 à 40 secondes.");
         startMonitor({ session: session, repo: repo, t0: Date.now(), runId: null, sha: null, done: false, names: payload.map(function (b) { return b.name; }) });
         return;
       }
@@ -252,8 +299,10 @@
       return r.json().then(function (j) { show("Erreur GitHub : " + (j.message || r.status), "err"); });
     }).catch(function () {
       show("Impossible de joindre GitHub. Vérifie ta connexion.", "err");
-    }).then(function () { $("go").disabled = false; });
-  };
+    }).then(function () { btn.disabled = false; });
+  }
+  $("go").onclick = function () { send("bots"); };
+  $("find").onclick = function () { send("find"); };
 
   // ---------- suivi en direct ----------
   var active = null;
@@ -333,7 +382,7 @@
     if (data && data.error) warnings.appendChild(el("li", null, data.error));
     (data && data.warnings || []).forEach(function (w) { warnings.appendChild(el("li", null, w)); });
 
-    if (data && data.quiz) $("runState").textContent += " · " + (data.quiz.title || "Quiz") + " (" + data.quiz.questions + " questions)";
+    renderQuiz(data);
 
     var list = data && data.bots && data.bots.length ? data.bots : (active ? active.names.map(function (n) { return { name: n, state: finished ? "arrete" : "connexion", detail: finished ? "" : "En attente du serveur…" }; }) : []);
     if (!list.length) { box.appendChild(el("div", "empty", "Aucun bot.")); return; }
@@ -358,6 +407,55 @@
       row.appendChild(d);
       box.appendChild(row);
     });
+  }
+
+  var SEARCH_LABELS = { recherche: "Recherche du quiz…", pret: "quiz candidats prêts · identification au lancement de la partie", attente: "Identification du quiz…", echec: "Quiz non identifié" };
+
+  function copyBtn(url) {
+    var b = el("button", "copy", "Copier");
+    b.type = "button";
+    b.onclick = function () { navigator.clipboard.writeText(url).then(function () { b.textContent = "Copié"; }); };
+    return b;
+  }
+
+  function renderQuiz(data) {
+    var box = $("quizBox");
+    box.textContent = "";
+    if (!data) return;
+    var q = data.quiz;
+    if (q) {
+      var t = el("div", "qt", "📘 " + (q.title || "Quiz") + " (" + q.questions + " questions)");
+      box.appendChild(t);
+      if (q.auto) box.appendChild(el("div", "hint", "Identifié automatiquement · empreinte " + q.score + " %" + (q.ambiguous ? " · plusieurs quiz possibles, le bon est déduit au fil des questions" : "")));
+      if (q.url) {
+        var line = el("div", "ql");
+        var a = el("a", null, q.url);
+        a.href = q.url; a.target = "_blank"; a.rel = "noopener";
+        line.appendChild(a);
+        line.appendChild(copyBtn(q.url));
+        box.appendChild(line);
+      }
+    } else if (data.search) {
+      var s = data.search;
+      var label = s.state === "pret" ? (s.found + " " + SEARCH_LABELS.pret) : (SEARCH_LABELS[s.state] || "");
+      box.appendChild(el("div", "qt", "🔎 « " + s.keywords + " »"));
+      box.appendChild(el("div", "hint", label));
+    }
+    var c = data.candidates || [];
+    if (c.length > 1 || (!q && c.length)) {
+      box.appendChild(el("div", "hint", "Autres candidats :"));
+      var ul = el("ul", "cands");
+      c.forEach(function (x) {
+        if (q && x.url === q.url) return;
+        var li = el("li", x.alive || !q ? "" : "out");
+        var a = el("a", null, x.title);
+        a.href = x.url; a.target = "_blank"; a.rel = "noopener"; a.title = x.url;
+        li.appendChild(a);
+        li.appendChild(el("span", null, x.score + " %"));
+        ul.appendChild(li);
+      });
+      if (ul.children.length) box.appendChild(ul);
+    }
   }
 
   // Arrête TOUTES les exécutions de bots en cours ou en attente (y compris celles lancées avant).
